@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net10.0;net11.0</TargetFrameworks>
+    <PackageId>Onisha</PackageId>
+    <Title>Onisha</Title>
+    <Description>High-performance Oniguruma 6.9.10 regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring zero-compile SIMD fast paths, Tier-0 Bytecode VM, Tier-1 DynamicMethod IL JIT with recursive subexpression calls, linear-time Lazy DFA / PikeVM ReDoS protection, and bounded lock-free XxHash64 caches.</Description>
+    <PackageTags>regex;regexp;oniguruma;textmate;simd;dfa;jit;aot</PackageTags>
+    <IsPackable>true</IsPackable>
+    <Optimize>true</Optimize>
+    <TieredPGO Condition="'$(TargetFramework)' != 'netstandard2.0'">true</TieredPGO>
+    <IsAotCompatible Condition="'$(TargetFramework)' != 'netstandard2.0'">true</IsAotCompatible>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
+    <InternalsVisibleTo Include="Onisha.Tests" />
+    <InternalsVisibleTo Include="Onisha.Benchmarks" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
+    <PackageReference Include="System.Memory" />
+    <PackageReference Include="System.Reflection.Emit.Lightweight" />
+  </ItemGroup>
+
+</Project>

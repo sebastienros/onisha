@@ -1,0 +1,138 @@
+name: Benchmarks
+
+permissions:
+  contents: read
+
+on:
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: 'BenchmarkDotNet --filter pattern (e.g. *, *OnigurumaNativeBenchmarks*, *RegressionBenchmarks*, *TextMateShapesBenchmarks*)'
+        required: false
+        default: '*OnigurumaNativeBenchmarks* *RegressionBenchmarks*'
+        type: string
+      base_ref:
+        description: 'Base git ref to compare against'
+        required: false
+        default: 'main'
+        type: string
+      job:
+        description: 'BenchmarkDotNet job preset'
+        required: false
+        default: 'short'
+        type: choice
+        options:
+          - short
+          - default
+          - medium
+      framework:
+        description: 'Target framework'
+        required: false
+        default: 'net11.0'
+        type: choice
+        options:
+          - net11.0
+      threshold:
+        description: 'Regression threshold (%)'
+        required: false
+        default: '10'
+        type: string
+
+  pull_request:
+    types: [labeled]
+
+jobs:
+  benchmark:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'run-benchmarks'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: 1
+      NUGET_PACKAGES: /mnt/nuget/packages
+      NUGET_HTTP_CACHE_PATH: ${{ github.workspace }}/.nuget/http-cache
+      NUGET_SCRATCH: ${{ github.workspace }}/.nuget/scratch
+      NUGET_PLUGINS_CACHE_PATH: ${{ github.workspace }}/.nuget/plugins
+      BENCH_FILTER: ${{ inputs.filter || '*OnigurumaNativeBenchmarks* *RegressionBenchmarks*' }}
+      BENCH_JOB: ${{ inputs.job || 'short' }}
+      BENCH_FRAMEWORK: ${{ inputs.framework || 'net11.0' }}
+      BENCH_THRESHOLD: ${{ inputs.threshold || '10' }}
+      BASE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || inputs.base_ref || 'main' }}
+
+    steps:
+    - name: Checkout head (PR / branch)
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        path: head
+        persist-credentials: false
+
+    - name: Checkout base
+      uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        ref: ${{ env.BASE_REF }}
+        path: base
+        persist-credentials: false
+
+    - name: Prepare Linux NuGet package directory
+      shell: bash
+      run: sudo install -d -o "$(id -u)" -g "$(id -g)" "$NUGET_PACKAGES"
+
+    - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: |
+          10.0.x
+          11.0.x
+        global-json-file: head/global.json
+
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version: '26'
+
+    - name: Run benchmarks on base (${{ env.BASE_REF }})
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd base
+        read -r -a FILTER_ARGS <<< "$BENCH_FILTER"
+        dotnet run --project benchmarks/Onisha.Benchmarks/Onisha.Benchmarks.csproj -c Release -f "$BENCH_FRAMEWORK" -- \
+          --filter "${FILTER_ARGS[@]}" --job "$BENCH_JOB" --exporters json --artifacts "${{ github.workspace }}/bench-artifacts/base"
+
+    - name: Run benchmarks on head
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd head
+        read -r -a FILTER_ARGS <<< "$BENCH_FILTER"
+        dotnet run --project benchmarks/Onisha.Benchmarks/Onisha.Benchmarks.csproj -c Release -f "$BENCH_FRAMEWORK" -- \
+          --filter "${FILTER_ARGS[@]}" --job "$BENCH_JOB" --exporters json --artifacts "${{ github.workspace }}/bench-artifacts/head"
+
+    - name: Compare base vs head
+      shell: bash
+      run: |
+        set -euo pipefail
+        node head/tools/compare_benchmarks.mjs \
+          "${{ github.workspace }}/bench-artifacts/base" \
+          "${{ github.workspace }}/bench-artifacts/head" \
+          --threshold "$BENCH_THRESHOLD" \
+          --out "${{ github.workspace }}/bench-artifacts/comparison.md"
+        cat "${{ github.workspace }}/bench-artifacts/comparison.md" >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Comment report on PR
+      if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        gh pr comment "$PR_NUMBER" --body-file "${{ github.workspace }}/bench-artifacts/comparison.md"
+
+    - name: Upload benchmark artifacts
+      if: always()
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: benchmark-results-${{ env.BENCH_FRAMEWORK }}
+        path: ${{ github.workspace }}/bench-artifacts
+        if-no-files-found: ignore

@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net11.0</TargetFrameworks>
+    <TargetFrameworks Condition="$([MSBuild]::IsOSPlatform('Windows'))">$(TargetFrameworks);net481</TargetFrameworks>
+    <Optimize>true</Optimize>
+    <TieredPGO Condition="'$(TargetFramework)' != 'net481'">true</TieredPGO>
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+    <DeterministicSourcePaths>false</DeterministicSourcePaths>
+    <AutoGenerateBindingRedirects Condition="'$(TargetFramework)' == 'net481'">true</AutoGenerateBindingRedirects>
+    <GenerateBindingRedirectsOutputType Condition="'$(TargetFramework)' == 'net481'">true</GenerateBindingRedirectsOutputType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BenchmarkDotNet" />
+    <PackageReference Include="GregsEx" />
+    <PackageReference Include="Onigwrap" />
+    <PackageReference Include="System.Text.Json" Condition="'$(TargetFramework)' == 'net481'" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" PrivateAssets="all" Condition="'$(TargetFramework)' == 'net481'" />
+    <ProjectReference Include="..\..\src\Onisha\Onisha.csproj" />
+  </ItemGroup>
+
+</Project>

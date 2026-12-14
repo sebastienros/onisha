@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Onisha/Onisha.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Onisha.Tests/Onisha.Tests.csproj" />
+  </Folder>
+  <Folder Name="/benchmarks/">
+    <Project Path="benchmarks/Onisha.Benchmarks/Onisha.Benchmarks.csproj" />
+  </Folder>
+</Solution>
