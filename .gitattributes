@@ -1,0 +1,9 @@
+* text=auto
+*.sh text eol=lf
+*.yml text eol=lf
+
+# Corpus integrity checks hash the original LF bytes on every platform.
+/tests/corpora/oniguruma/*.json text eol=lf
+/tests/corpora/oniguruma/*.txt text eol=lf
+/tests/corpora/oniguruma/*.md text eol=lf
+/tests/corpora/oniguruma/*.gz binary
