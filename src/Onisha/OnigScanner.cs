@@ -514,10 +514,15 @@ public sealed class OnigScanner
                     }
 
                 Attempt:
-                    // Fast Path: Tier-1 IL JIT single-position MatchAt (when eligible & no prior memo/work needed!)
+                    // Fast Path: Tier-2 IL JIT & Tier-1 MicroJit single-position MatchAt (when eligible & no prior memo/work needed!)
                     if (_allowTier1 && e.Work == 0 && e.Memo == 0 && e.Program.LeadingRunPc < 0)
                     {
-                        var jit = e.Core.GetOrTickIl();
+                        var jit = e.Core.JitArtifact;
+                        if (jit is null)
+                        {
+                            e.Core.TickAutoTierUp();
+                            jit = e.Core.JitArtifact;
+                        }
                         if (jit is not null)
                         {
                             int ilRes = e.Core.RunIl(
@@ -541,6 +546,30 @@ public sealed class OnigScanner
                             }
                             // BacktrackLimitExceeded or FallbackToVm -> fall through to Tier-0 VM with full work & memo tracking!
                         }
+#if !NETSTANDARD2_0
+                        else if (e.Core.ActiveMicroJit is { } mj && !e.Core.ShouldBypassMicroJitForShortDeterministic(input.Length))
+                        {
+                            int mjRes = e.Core.RunMicroJit(
+                                mj, input, startAt, pos, anchoredAtScanFrom: true, e.Captures,
+                                writeCaps: true, e.Core.IlBacktrackBudget, _activeDeadline);
+                            if (mjRes == IlStatus.Matched)
+                            {
+                                Park(i, ref e, startAt);
+                                winner = i;
+                                return OnigSearchStatus.Match;
+                            }
+                            if (mjRes == IlStatus.NoMatch)
+                            {
+                                e.Covered = BytecodeInterpreter.NextStart(input, pos, leadingEnd: -1);
+                                continue;
+                            }
+                            if (mjRes == IlStatus.TimedOut)
+                            {
+                                winner = -1;
+                                return OnigSearchStatus.TimedOut;
+                            }
+                        }
+#endif
                     }
 
                     var vmStatus = BytecodeInterpreter.MatchAt(

@@ -11,23 +11,45 @@ namespace Onisha.Tests;
 public class TierAndCacheTests
 {
     [Fact]
-    public void AutoTierUpPromotesHotPatternToTier1Il()
+    public void AutoTierUpPromotesHotPatternThroughMicroJitToIl()
     {
-        var opts = new OnigOptions { ExecutionMode = OnigExecutionMode.AutoTierUp, TierUpThreshold = 3, UseCache = false };
+        var opts = new OnigOptions
+        {
+            ExecutionMode = OnigExecutionMode.AutoTierUp,
+            TierUpThreshold = 3,
+            IlTierUpThreshold = 6,
+            UseCache = false,
+        };
         var regex = new OnigRegex(@"\b(?!_)[a-z]+(?=\()", OnigPatternOptions.CaptureGroup, opts);
 
+        Assert.False(regex.IsMicroJitCompiled);
         Assert.False(regex.IsTier1Compiled);
         for (int i = 0; i < 3; i++)
         {
             Assert.True(regex.TryFind("foo(1)".AsSpan(), 0, out var m));
             Assert.Equal(new OnigMatchSpan(0, 3), m);
+            Assert.False(regex.IsMicroJitCompiled);
             Assert.False(regex.IsTier1Compiled);
         }
 
-        // 4th execution exceeds TierUpThreshold (3) -> tiers up to Tier-1 DynamicMethod IL!
+        // 4th execution exceeds TierUpThreshold (3) -> tiers up to Tier-1 MicroJit!
         Assert.True(regex.TryFind("bar(2)".AsSpan(), 0, out var m4));
         Assert.Equal(new OnigMatchSpan(0, 3), m4);
+        if (OnigRegex.IsMicroJitSupported)
+        {
+            Assert.True(regex.IsMicroJitCompiled);
+            Assert.False(regex.IsTier1Compiled);
+        }
+
+        // Calls 5..6 stay on Tier-1 MicroJit
+        for (int i = 0; i < 2; i++)
+            Assert.True(regex.TryFind("baz(3)".AsSpan(), 0, out _));
+
+        // 7th execution exceeds IlTierUpThreshold (6) -> promotes to Tier-2 DynamicMethod IL and releases MicroJit!
+        Assert.True(regex.TryFind("qux(4)".AsSpan(), 0, out var m7));
+        Assert.Equal(new OnigMatchSpan(0, 3), m7);
         Assert.True(regex.IsTier1Compiled);
+        Assert.False(regex.IsMicroJitCompiled);
     }
 
     [Fact]
@@ -42,10 +64,20 @@ public class TierAndCacheTests
         var interpreted = new OnigRegex(pat, OnigPatternOptions.CaptureGroup, new OnigOptions { ExecutionMode = OnigExecutionMode.Interpreted, UseCache = false });
         for (int i = 0; i < 20; i++) Assert.True(interpreted.IsMatch("  string s"));
         Assert.False(interpreted.IsTier1Compiled);
+        Assert.False(interpreted.IsMicroJitCompiled);
+
+        var microJit = new OnigRegex(pat, OnigPatternOptions.CaptureGroup, new OnigOptions { ExecutionMode = OnigExecutionMode.MicroJit, UseCache = false });
+        Assert.False(microJit.IsTier1Compiled);
+        Assert.True(microJit.IsMatch("  int x"));
 
         var noIl = new OnigRegex(pat, OnigPatternOptions.CaptureGroup, new OnigOptions { ExecutionMode = OnigExecutionMode.AutoTierUp, DisableIlCompilation = true, UseCache = false });
-        for (int i = 0; i < 20; i++) Assert.True(noIl.IsMatch("  void f"));
+        for (int i = 0; i < 40; i++) Assert.True(noIl.IsMatch("  void f"));
         Assert.False(noIl.IsTier1Compiled);
+
+        var untrusted = new OnigRegex(pat, OnigPatternOptions.CaptureGroup, OnigOptions.Untrusted with { UseCache = false });
+        for (int i = 0; i < 40; i++) Assert.True(untrusted.IsMatch("  void f"));
+        Assert.False(untrusted.IsTier1Compiled);
+        Assert.False(untrusted.IsMicroJitCompiled);
     }
 
     [Fact]
@@ -53,7 +85,7 @@ public class TierAndCacheTests
     {
         // Classic catastrophic backtracking (a+)+b -> promoted to Linear Engine (Lazy DFA / PikeVM), O(n)!
         string evil = new string('a', 100) + "!";
-        foreach (var opts in new[] { OnigOptions.Default, OnigOptions.Linear, OnigOptions.NoIl, OnigOptions.Untrusted })
+        foreach (var opts in new[] { OnigOptions.Default, OnigOptions.Linear, OnigOptions.MicroJit, OnigOptions.NoIl, OnigOptions.Untrusted })
         {
             var regex = new OnigRegex("(a+)+b", OnigPatternOptions.None, opts);
             var sw = Stopwatch.StartNew();
@@ -78,7 +110,7 @@ public class TierAndCacheTests
             var regexes = new List<OnigRegex>();
             for (int i = 0; i < 32; i++)
             {
-                // Distinct patterns eligible for Tier-1 IL (not SpecializedMatcher)
+                // Distinct patterns eligible for Tier-2 IL (not SpecializedMatcher)
                 var r = new OnigRegex($@"\b(?!_)kw{i}_[a-z]+(?=\()", OnigPatternOptions.CaptureGroup, OnigOptions.Compiled);
                 Assert.True(r.IsMatch($"kw{i}_abc()"));
                 regexes.Add(r);
@@ -86,7 +118,7 @@ public class TierAndCacheTests
 
             Assert.True(OnigCache.IlCount <= 8);
             int stillCompiled = regexes.Count(r => r.IsTier1Compiled);
-            Assert.True(stillCompiled <= 8, $"Expected at most 8 live Tier-1 compiled cores, got {stillCompiled}");
+            Assert.True(stillCompiled <= 8, $"Expected at most 8 live Tier-2 IL compiled cores, got {stillCompiled}");
 
             // Evicted cores still execute accurately on Tier-0 Bytecode VM!
             for (int i = 0; i < regexes.Count; i++)
@@ -125,7 +157,7 @@ public class TierAndCacheTests
     }
 
     [Fact]
-    public void NativeAotSimulationFallsBackCleanlyToBytecodeAndLazyDfa()
+    public void NativeAotSimulationUsesMicroJitWithoutDynamicIl()
     {
         try
         {
@@ -135,6 +167,8 @@ public class TierAndCacheTests
             for (int i = 0; i < 5; i++)
                 Assert.True(regex.IsMatch("xx bar123baz yy"));
             Assert.False(regex.IsTier1Compiled);
+            if (OnigRegex.IsMicroJitSupported)
+                Assert.True(regex.IsMicroJitCompiled);
             Assert.True(regex.TryFind("xx foo42baz yy".AsSpan(), 0, out var m));
             Assert.Equal(new OnigMatchSpan(3, 8), m);
         }

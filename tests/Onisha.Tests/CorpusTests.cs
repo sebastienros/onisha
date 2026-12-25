@@ -9,8 +9,9 @@ namespace Onisha.Tests;
 
 /// <summary>
 /// Replays ALL native Oniguruma 6.9.10 observations from GregsEx's corpora (1,200+ edge cases and 28,000+ TextMate grammar cases)
-/// across Tier-0 Interpreted, Tier-1 Compiled IL JIT, AutoTierUp, NoIl, and MemoAlwaysOn!
+/// across Tier-0 Interpreted, Tier-1 MicroJit, Tier-2 Compiled IL JIT, AutoTierUp, NoIl, and MemoAlwaysOn!
 /// </summary>
+[Collection("GlobalCacheAndDynamicCode")]
 public class CorpusTests
 {
     [Fact]
@@ -20,6 +21,10 @@ public class CorpusTests
     [Fact]
     public void EdgeCasesMatchNativeOniguruma_Compiled()
         => AssertCases(Read("edge-cases.json"), Read("edge-cases.expected.json"), minimumOutcomes: 1200, OnigOptions.Compiled);
+
+    [Fact]
+    public void EdgeCasesMatchNativeOniguruma_MicroJit()
+        => AssertCases(Read("edge-cases.json"), Read("edge-cases.expected.json"), minimumOutcomes: 1200, OnigOptions.MicroJit);
 
     [Fact]
     public void EdgeCasesMatchNativeOniguruma_AutoTierUp()
@@ -42,8 +47,16 @@ public class CorpusTests
         => AssertCases(Read("grammar-cases.json.gz"), Read("grammar-cases.expected.json.gz"), minimumOutcomes: 28000, OnigOptions.Compiled);
 
     [Fact]
+    public void GrammarPatternsMatchNativeOniguruma_MicroJit()
+        => AssertCases(Read("grammar-cases.json.gz"), Read("grammar-cases.expected.json.gz"), minimumOutcomes: 28000, OnigOptions.MicroJit);
+
+    [Fact]
     public void GrammarPatternsMatchNativeOniguruma_AutoTierUp()
         => AssertCases(Read("grammar-cases.json.gz"), Read("grammar-cases.expected.json.gz"), minimumOutcomes: 28000, OnigOptions.TextMate);
+
+    [Fact]
+    public void GrammarPatternsMatchNativeOniguruma_NoIl()
+        => AssertCases(Read("grammar-cases.json.gz"), Read("grammar-cases.expected.json.gz"), minimumOutcomes: 28000, OnigOptions.NoIl);
 
     [Fact]
     public void GrammarPatternsMatchNativeOniguruma_MemoAlwaysOn()
@@ -104,7 +117,7 @@ public class CorpusTests
                     int start = outcome![0]!.GetValue<int>();
                     var native = outcome[1];
                     var status = workspace.FindCaptures(text.AsSpan(), start, groups, out _);
-                    string context = $"[#{i}] {source} on {JsonValue.Create(text)!.ToJsonString()} from {start} (mode={options.ExecutionMode}, tier1={regex.IsTier1Compiled})";
+                    string context = $"[#{i}] {source} on {JsonValue.Create(text)!.ToJsonString()} from {start} (mode={options.ExecutionMode}, tier1={regex.IsTier1Compiled}, mj={regex.IsMicroJitCompiled})";
 
                     if (nearLimit && status == OnigSearchStatus.LimitExceeded)
                         continue;

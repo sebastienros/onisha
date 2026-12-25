@@ -8,6 +8,7 @@ namespace Onisha.Tests;
 /// <summary>
 /// Ports GregsEx's ApiTests, MultiFoldTests, AltSwitchTests, LeadingRunTests, MemoTests, and PrecededTests.
 /// </summary>
+[Collection("GlobalCacheAndDynamicCode")]
 public class ApiAndSemanticsTests
 {
     private static OnigRegex Pattern(string source, OnigPatternOptions patOpts = OnigPatternOptions.CaptureGroup, OnigOptions? opts = null)

@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <TargetFrameworks>netstandard2.0;net10.0;net11.0</TargetFrameworks>
+    <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
+    <TargetFrameworks Condition="'$(BundledNETCoreAppTargetFrameworkVersion)' != '' And $([MSBuild]::VersionGreaterThanOrEquals('$(BundledNETCoreAppTargetFrameworkVersion)', '11.0'))">netstandard2.0;net10.0;net11.0</TargetFrameworks>
     <PackageId>Onisha</PackageId>
     <Title>Onisha</Title>
-    <Description>High-performance Oniguruma 6.9.10 regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring zero-compile SIMD fast paths, Tier-0 Bytecode VM, Tier-1 DynamicMethod IL JIT with recursive subexpression calls, linear-time Lazy DFA / PikeVM ReDoS protection, and bounded lock-free XxHash64 caches.</Description>
+    <Description>High-performance Oniguruma 6.9.10 regular expression engine for .NET (netstandard2.0, net10.0, net11.0) featuring zero-compile SIMD fast paths, Tier-0 Bytecode VM, Tier-1 MicroJit native x64/ARM64 compilation, Tier-2 DynamicMethod IL JIT with recursive subexpression calls, linear-time Lazy DFA / PikeVM ReDoS protection, and bounded lock-free XxHash64 caches.</Description>
     <PackageTags>regex;regexp;oniguruma;textmate;simd;dfa;jit;aot</PackageTags>
     <IsPackable>true</IsPackable>
     <Optimize>true</Optimize>
@@ -25,6 +26,10 @@
   <ItemGroup Condition="'$(TargetFramework)' == 'netstandard2.0'">
     <PackageReference Include="System.Memory" />
     <PackageReference Include="System.Reflection.Emit.Lightweight" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' != 'netstandard2.0'">
+    <PackageReference Include="MicroJit" />
   </ItemGroup>
 
 </Project>

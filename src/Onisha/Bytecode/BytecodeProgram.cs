@@ -96,9 +96,11 @@ public sealed class OnigLiteralTable
     private readonly (string Text, byte Anchors)[][] _buckets;
     private readonly (string Text, byte Anchors)[] _emptyEntries;
     private readonly (string Text, byte Anchors)[] _nonAsciiEntries;
+    internal readonly (string Text, byte Anchors)[] AllEntries;
 
     public OnigLiteralTable(List<(string Text, byte Anchors)> entries, bool behind)
     {
+        AllEntries = entries.ToArray();
         var buckets = new List<(string, byte)>[128];
         var empty = new List<(string, byte)>();
         var nonAscii = new List<(string, byte)>();
