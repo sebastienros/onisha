@@ -11,6 +11,16 @@ public static class Program
             ComparisonRunner.Run(args);
             return;
         }
+        if (args.Length > 0 && args[0].Equals("--microjit", StringComparison.OrdinalIgnoreCase))
+        {
+            MicroJitEvaluationRunner.Run();
+            return;
+        }
+        if (args.Length >= 3 && args[0].Equals("--microjit-mem", StringComparison.OrdinalIgnoreCase))
+        {
+            MicroJitEvaluationRunner.RunMemoryChild(args[1], int.Parse(args[2]));
+            return;
+        }
 
 #if NET11_0_OR_GREATER
         // BenchmarkDotNet 0.15.x does not yet recognize net11.0 in CsProjCoreToolchain;

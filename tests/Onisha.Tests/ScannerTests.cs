@@ -6,6 +6,7 @@ namespace Onisha.Tests;
 /// Ports GregsEx's ScannerTests: earliest-start selection, tie breaking, caching on strings &amp; versioned spans,
 /// give-up retries, \G / \K, warm zero-allocation, and exhaustive corpus selection agreement (sizes 3, 9, 64, 65, 130).
 /// </summary>
+[Collection("GlobalCacheAndDynamicCode")]
 public class ScannerTests
 {
     private static OnigScanner Scanner(params string[] patterns)

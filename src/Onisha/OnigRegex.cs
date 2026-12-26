@@ -1,6 +1,11 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+#if !NETSTANDARD2_0
+using MicroJit.Ir;
+using MicroJit.Runtime;
+#endif
 using Onisha.Analysis;
 using Onisha.Bytecode;
 using Onisha.Compiler;
@@ -12,14 +17,21 @@ namespace Onisha;
 
 /// <summary>
 /// Immutable, thread-safe compiled Oniguruma core (shared across <see cref="OnigRegex"/> instances &amp; cached by <see cref="OnigCache"/>).
-/// Orchestrates all 4 execution engines (copied from Regine):
+/// Orchestrates all execution engines (copied from Regine):
 ///   1. Zero-Compile Specialized SIMD Fast Paths (Literal, MultiLiteral AVX2 Teddy, CharClassRun, Identifier, LookaheadLiteral)
 ///   2. Tier-0 Oniguruma Bytecode VM (instant cold first run + 100% full Oniguruma 6.9.10 feature coverage)
-///   3. Tier-1 DynamicMethod IL JIT (automatic tick-based tier-up on repeated runs, works on net481, net10.0, net11.0!)
-///   4. Non-Backtracking Linear-Time Engine (Minterm Lazy DFA + PikeVM ReDoS fallback!)
+///   3. Tier-1 MicroJit Native x64/ARM64 Backend (100% NativeAOT-compatible, zero Reflection.Emit, automatic Gen2 GC memory reclamation)
+///   4. Tier-2 DynamicMethod IL JIT (automatic tick-based tier-up on hot patterns, works on net481, net10.0, net11.0!)
+///   5. Non-Backtracking Linear-Time Engine (Minterm Lazy DFA + PikeVM ReDoS fallback!)
 /// </summary>
 internal sealed class CompiledOnigCore
 {
+#if !NETSTANDARD2_0
+    private static readonly ExecutionOptions s_microJitInfiniteFuel = new() { Fuel = long.MaxValue / 2, MaxRecursionDepth = 64 };
+    private static readonly ExecutionOptions s_microJitShortSuppressGc = new() { Fuel = 250_000, MaxRecursionDepth = 64, SuppressGcTransition = true };
+    private static readonly ExecutionOptions s_microJitTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64, SuppressGcTransition = true };
+#endif
+
     public readonly string Source;
     public readonly OnigPatternOptions PatternOptions;
     public readonly AnalyzedOnigPattern Analyzed;
@@ -32,19 +44,25 @@ internal sealed class CompiledOnigCore
     public readonly long DefaultMaxWork;
     public readonly OnigExecutionMode Mode;
     public readonly int TierUpThreshold;
+    public readonly int IlTierUpThreshold;
     public readonly bool DisableIlCompilation;
+    public readonly bool DisableMicroJitCompilation;
     public readonly int MaxIlExpandedNodes;
     public readonly bool IsCached;
 
-    // Fast-fail upfront prefilters (avoid RunIl/fixed/VM entry on non-matching lines!)
+    // Fast-fail upfront prefilters (avoid RunIl/MicroJit/fixed/VM entry on non-matching lines!)
     private readonly string? _fastRequiredLiteral;
     private readonly bool _fastRequiredIsLeadingExact;
     private readonly Simd.SimdScanners.CompiledCharClass? _fastRequiredUnits;
 
-    // Tier-1 JIT state
+    // Tier-2 Optimizing JIT state (DynamicMethod IL; atomically swapped/evicted via single reference)
     private volatile CompiledIlArtifact? _jitArtifact;
+    // Tier-1 Baseline Native JIT state (MicroJit x64/ARM64; atomically swapped/evicted via single reference)
+    private volatile CompiledMicroJitArtifact? _microJitArtifact;
     private int _ticks;
-    private int _tierUpState; // 0 = not started, 1 = compiling/done, 2 = ineligible/evicted
+    // 0 = Tier-0 initial, 1 = Tier-1 MicroJit compiling, 2 = Tier-1 MicroJit active (eligible for Tier-2 IL),
+    // 3 = Tier-2 IL compiling, 4 = terminal (Tier-2 IL active or all applicable tiers exhausted/capacity-evicted)
+    private int _tierUpState;
 
     // Optional test override to exercise !IsDynamicCodeSupported (NativeAOT) path on JIT runtimes
     internal static bool DisableDynamicCodeForTesting;
@@ -55,7 +73,7 @@ internal sealed class CompiledOnigCore
     private volatile bool _useLinearForIsMatch;
     private bool _linearAttempted;
 
-    // Reusable per-thread Tier-1 backtrack stack (zero alloc on warm calls!)
+    // Reusable per-thread Tier-2 IL backtrack stack (zero alloc on warm calls!)
     [ThreadStatic]
     private static int[]? t_ilBtStack;
 
@@ -82,7 +100,9 @@ internal sealed class CompiledOnigCore
         DefaultMaxWork = options.MaxWork;
         Mode = options.ExecutionMode;
         TierUpThreshold = options.TierUpThreshold;
+        IlTierUpThreshold = options.IlTierUpThreshold;
         DisableIlCompilation = options.DisableIlCompilation;
+        DisableMicroJitCompilation = options.DisableMicroJitCompilation;
         MaxIlExpandedNodes = options.MaxIlExpandedNodes;
         IsCached = isCached;
 
@@ -107,7 +127,11 @@ internal sealed class CompiledOnigCore
         {
             if (options.ExecutionMode == OnigExecutionMode.Compiled)
             {
-                TryTierUpToIl();
+                TryCompileEagerIlOrFallback();
+            }
+            else if (options.ExecutionMode == OnigExecutionMode.MicroJit)
+            {
+                TryCompileEagerMicroJit();
             }
             else if (options.ExecutionMode == OnigExecutionMode.Linear
                 || (options.ExecutionMode == OnigExecutionMode.AutoTierUp && analyzed.HasAmbiguousNestedQuantifier))
@@ -165,51 +189,97 @@ internal sealed class CompiledOnigCore
     }
 
     public bool IsTier1Compiled => _jitArtifact is not null;
+    public bool IsMicroJitCompiled => _microJitArtifact is { IsDisposed: false };
+    internal int MicroJitMachineCodeBytes => _microJitArtifact?.MachineCodeBytes ?? 0;
 
     internal CompiledIlArtifact? JitArtifact => _jitArtifact;
+    internal CompiledMicroJitArtifact? ActiveMicroJit => _microJitArtifact;
+    internal bool PreferLinear => _preferLinear;
+
+    private bool CanUseIl =>
+        !DisableIlCompilation && MaxIlExpandedNodes > 0
+        && (!IsCached || OnigCache.IlMaxSize > 0)
+        && Polyfill.IsDynamicCodeSupported && !DisableDynamicCodeForTesting;
+
+    private bool CanUseMicroJit =>
+        !DisableMicroJitCompilation && MicroJitCompiler.IsSupported
+        && (!IsCached || OnigCache.MicroJitMaxSize > 0);
 
     internal void EvictIl(CompiledIlArtifact expected)
     {
         if (ReferenceEquals(Interlocked.CompareExchange(ref _jitArtifact, null, expected), expected))
         {
-            Interlocked.Exchange(ref _tierUpState, 2);
-            if (_bytecode is not { IsDeterministic: true }
-                && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
-            {
-                _useLinearForIsMatch = true;
-            }
+            Interlocked.Exchange(ref _tierUpState, 4);
+            TryPromoteLazyDfaForIsMatch();
         }
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    internal void TryTierUpToIl()
+    internal void EvictMicroJit(CompiledMicroJitArtifact expected)
     {
-        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
-            return;
-
-        if (!DisableIlCompilation && MaxIlExpandedNodes > 0
-            && (!IsCached || OnigCache.IlMaxSize > 0)
-            && Polyfill.IsDynamicCodeSupported && !DisableDynamicCodeForTesting)
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _microJitArtifact, null, expected), expected))
         {
-            CompiledIlArtifact? compiled = IsCached
-                ? OnigCache.TryGetCachedIl(Source, PatternOptions, MaxIlExpandedNodes, this)
-                : null;
-
-            bool fromIlCache = compiled is not null;
-            compiled ??= IlCompiler.TryCompile(Analyzed, MaxIlExpandedNodes);
-
-            if (compiled is not null)
-            {
-                _jitArtifact = compiled;
-                if (IsCached && !fromIlCache)
-                {
-                    OnigCache.StoreCachedIl(Source, PatternOptions, MaxIlExpandedNodes, compiled, this);
-                }
-                return;
-            }
+            Interlocked.Exchange(ref _tierUpState, 4);
+            expected.ReleaseOwner();
         }
+    }
 
-        _tierUpState = 2;
+    /// <summary>
+    /// Called by <see cref="OnigCache"/> on Gen2 GC when a cached MicroJit artifact sat unused across a full Gen2 cycle.
+    /// Releases the native module immediately while resetting tier-up state so the core can transparently re-compile if used again.
+    /// </summary>
+    internal void DemoteIdleMicroJit(CompiledMicroJitArtifact expected)
+    {
+        if (ReferenceEquals(Interlocked.CompareExchange(ref _microJitArtifact, null, expected), expected))
+        {
+            Interlocked.Exchange(ref _ticks, 0);
+            if (_jitArtifact is null)
+                Interlocked.Exchange(ref _tierUpState, 0);
+            expected.ReleaseOwner();
+        }
+    }
+
+    private bool TryInstallMicroJit()
+    {
+        if (!CanUseMicroJit)
+            return false;
+
+        CompiledMicroJitArtifact? compiled = IsCached
+            ? OnigCache.TryGetCachedMicroJit(Source, PatternOptions, this)
+            : null;
+
+        bool fromCache = compiled is not null;
+        compiled ??= MicroJitCompiler.TryCompile(GetOrCompileBytecode());
+        if (compiled is null)
+            return false;
+
+        _microJitArtifact = compiled;
+        if (IsCached && !fromCache)
+            OnigCache.StoreCachedMicroJit(Source, PatternOptions, compiled, this);
+        return true;
+    }
+
+    private bool TryInstallIl()
+    {
+        if (!CanUseIl)
+            return false;
+
+        CompiledIlArtifact? compiled = IsCached
+            ? OnigCache.TryGetCachedIl(Source, PatternOptions, MaxIlExpandedNodes, this)
+            : null;
+
+        bool fromIlCache = compiled is not null;
+        compiled ??= IlCompiler.TryCompile(Analyzed, MaxIlExpandedNodes);
+        if (compiled is null)
+            return false;
+
+        _jitArtifact = compiled;
+        if (IsCached && !fromIlCache)
+            OnigCache.StoreCachedIl(Source, PatternOptions, MaxIlExpandedNodes, compiled, this);
+        return true;
+    }
+
+    private void TryPromoteLazyDfaForIsMatch()
+    {
         if (_bytecode is not { IsDeterministic: true }
             && Analyzed.IsLinearEligible && GetOrBuildLinearEngine() is { SupportsLazyDfa: true })
         {
@@ -217,21 +287,102 @@ internal sealed class CompiledOnigCore
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal CompiledIlArtifact? GetOrTickIl()
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryCompileEagerMicroJit()
     {
-        var jit = _jitArtifact;
-        if (jit is not null) return jit;
+        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
+            return;
 
-        if (Mode == OnigExecutionMode.AutoTierUp && _tierUpState == 0)
+        TryInstallMicroJit();
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryCompileEagerIlOrFallback()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 3, 0) != 0)
+            return;
+
+        if (TryInstallIl())
         {
-            if (Interlocked.Increment(ref _ticks) > TierUpThreshold)
+            Volatile.Write(ref _tierUpState, 4);
+            return;
+        }
+
+        if (!TryInstallMicroJit())
+            TryPromoteLazyDfaForIsMatch();
+
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTierUpFromTier0()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 1, 0) != 0)
+            return;
+
+        bool canLaterPromoteToIl = CanUseIl;
+
+        // Tier-1: MicroJit baseline native JIT (unless IL is already scheduled at or before TierUpThreshold)
+        if ((!canLaterPromoteToIl || IlTierUpThreshold > TierUpThreshold) && TryInstallMicroJit())
+        {
+            Volatile.Write(ref _tierUpState, canLaterPromoteToIl ? 2 : 4);
+            return;
+        }
+
+        // MicroJit unavailable, disabled, or pattern ineligible: try Tier-2 IL directly, else Lazy DFA IsMatch
+        if (!TryInstallIl())
+            TryPromoteLazyDfaForIsMatch();
+
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void TryTierUpFromMicroJitToIl()
+    {
+        if (Interlocked.CompareExchange(ref _tierUpState, 3, 2) != 2)
+            return;
+
+        if (TryInstallIl())
+        {
+            // Release Tier-1 MicroJit artifact (from both this core and the MicroJit cache) immediately so we
+            // never retain both MicroJit and IL native code for the same expression.
+            var oldMj = Interlocked.Exchange(ref _microJitArtifact, null);
+            if (oldMj is not null)
             {
-                TryTierUpToIl();
-                return _jitArtifact;
+                if (IsCached)
+                    OnigCache.RemoveCachedMicroJit(Source, PatternOptions, oldMj, this);
+                oldMj.ReleaseOwner();
             }
         }
-        return null;
+
+        Volatile.Write(ref _tierUpState, 4);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void TickAutoTierUp()
+    {
+        int state = Volatile.Read(ref _tierUpState);
+        if (state == 4) return;
+
+        if (Mode == OnigExecutionMode.AutoTierUp)
+        {
+            if (state == 0)
+            {
+                if (Interlocked.Increment(ref _ticks) > TierUpThreshold)
+                    TryTierUpFromTier0();
+            }
+            else if (state == 2)
+            {
+                if (Interlocked.Increment(ref _ticks) > IlTierUpThreshold)
+                    TryTierUpFromMicroJitToIl();
+            }
+        }
+        else if (Mode == OnigExecutionMode.MicroJit && state == 0)
+        {
+            // Re-compile seamlessly if an eager MicroJit core was demoted while idle during a Gen2 GC
+            TryCompileEagerMicroJit();
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -267,7 +418,8 @@ internal sealed class CompiledOnigCore
         long deadlineTicks,
         CancellationToken cancellation,
         int requiredAt = BytecodeInterpreter.RequiredUnknown,
-        bool allowTier1 = true)
+        bool allowTier1 = true,
+        bool needAllCaptures = true)
     {
         if (cancellation.IsCancellationRequested) return MatchStatus.Cancelled;
         if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks) return MatchStatus.TimedOut;
@@ -292,7 +444,7 @@ internal sealed class CompiledOnigCore
             return MatchStatus.NoMatch;
         }
 
-        // Upfront inline fast-fail on required literal / tiny ASCII required-units class (skips RunIl/fixed/VM on non-matching lines!)
+        // Upfront inline fast-fail on required literal / tiny ASCII required-units class (skips RunIl/MicroJit/fixed/VM on non-matching lines!)
         if (!anchoredAtScanFrom && requiredAt == BytecodeInterpreter.RequiredUnknown)
         {
             if (text.Length - scanFrom < Analyzed.MinLength)
@@ -311,7 +463,7 @@ internal sealed class CompiledOnigCore
             }
         }
 
-        // Engine 4 (Linear Mode or promoted ReDoS-safe pattern): Lazy DFA / PikeVM
+        // Engine 5 (Linear Mode or promoted ReDoS-safe pattern): Lazy DFA / PikeVM
         if (_preferLinear && _linearEngine is not null && !cancellation.CanBeCanceled)
         {
             var linStatus = _linearEngine.TryMatch(text, startAt, scanFrom, anchoredAtScanFrom, captureRegisters, deadlineTicks, cancellation);
@@ -319,10 +471,16 @@ internal sealed class CompiledOnigCore
                 return MapLinearStatus(linStatus);
         }
 
-        // Engine 3: Tier-1 DynamicMethod IL JIT (when not constrained by custom tight MaxWork or cancellation)
+        // Engine 4 (Tier-2 DynamicMethod IL JIT) & Engine 3 (Tier-1 MicroJit Native x64/ARM64 JIT)
         if (allowTier1 && !cancellation.CanBeCanceled)
         {
-            var jit = GetOrTickIl();
+            var jit = _jitArtifact;
+            if (jit is null)
+            {
+                TickAutoTierUp();
+                jit = _jitArtifact;
+            }
+
             if (jit is not null)
             {
                 int ilRes = RunIl(jit, text, startAt, scanFrom, anchoredAtScanFrom, captureRegisters, IlBacktrackBudget, ref ilBtStack, deadlineTicks);
@@ -338,6 +496,22 @@ internal sealed class CompiledOnigCore
                 }
                 // IlStatus.FallbackToVm (surrogate hit) or non-linear BacktrackLimitExceeded -> Tier-0 Bytecode VM!
             }
+#if !NETSTANDARD2_0
+            else if (_microJitArtifact is { } mj)
+            {
+                int mjRes = RunMicroJit(mj, text, startAt, scanFrom, anchoredAtScanFrom, captureRegisters, needAllCaptures, IlBacktrackBudget, deadlineTicks);
+                if (mjRes == IlStatus.Matched) return MatchStatus.Matched;
+                if (mjRes == IlStatus.NoMatch) return MatchStatus.NoMatch;
+                if (mjRes == IlStatus.TimedOut) return MatchStatus.TimedOut;
+                if (mjRes == IlStatus.BacktrackLimitExceeded)
+                {
+                    var linFallback = ExecuteLinearFallback(text, startAt, scanFrom, anchoredAtScanFrom, captureRegisters, deadlineTicks, cancellation);
+                    if (linFallback != MatchStatus.BacktrackLimitExceeded)
+                        return linFallback;
+                }
+                // IlStatus.FallbackToVm (surrogate / non-ASCII Unicode / evicted module / stack overflow) -> Tier-0 Bytecode VM!
+            }
+#endif
         }
 
         // Engine 2: Tier-0 Bytecode VM
@@ -413,7 +587,13 @@ internal sealed class CompiledOnigCore
 
         if (!cancellation.CanBeCanceled && maxWork == DefaultMaxWork)
         {
-            var jit = GetOrTickIl();
+            var jit = _jitArtifact;
+            if (jit is null)
+            {
+                TickAutoTierUp();
+                jit = _jitArtifact;
+            }
+
             if (jit is not null)
             {
                 Span<int> capBuf = Analyzed.HasBackreferences ? stackalloc int[GroupCount * 2] : default;
@@ -428,11 +608,334 @@ internal sealed class CompiledOnigCore
                         return lin;
                 }
             }
+#if !NETSTANDARD2_0
+            else if (_microJitArtifact is { } mj)
+            {
+                int mjRes = RunMicroJit(mj, text, startAt, scanFrom, anchoredAtScanFrom: false, default, writeCaps: false, IlBacktrackBudget, deadlineTicks);
+                if (mjRes == IlStatus.Matched) return MatchStatus.Matched;
+                if (mjRes == IlStatus.NoMatch) return MatchStatus.NoMatch;
+                if (mjRes == IlStatus.TimedOut) return MatchStatus.TimedOut;
+                if (mjRes == IlStatus.BacktrackLimitExceeded)
+                {
+                    var lin = ExecuteLinearIsMatchFallback(text, startAt, deadlineTicks, cancellation);
+                    if (lin != MatchStatus.BacktrackLimitExceeded)
+                        return lin;
+                }
+            }
+#endif
         }
 
         Span<int> smallCaps = GroupCount <= 16 ? stackalloc int[GroupCount * 2] : new int[GroupCount * 2];
         return Execute(text, startAt, startAt, anchoredAtScanFrom: false, smallCaps, vmState, ref ilBtStack, maxWork, deadlineTicks, cancellation, allowTier1: false);
     }
+
+    [MethodImpl(Polyfill.AggressiveOptimization)]
+    public int CountMatchesFast(
+        ReadOnlySpan<char> input,
+        int startAt,
+        long deadlineTicks,
+        TimeSpan matchTimeout)
+    {
+        if (Specialized is { } spec && deadlineTicks == 0)
+            return spec.CountMatches(input, startAt);
+
+        if (_jitArtifact is null)
+            TickAutoTierUp();
+
+#if !NETSTANDARD2_0
+        // Whole-corpus native MicroJit count loop (single managed->native transition for the entire haystack!)
+        if (!_preferLinear && _jitArtifact is null && _microJitArtifact is { } mj && !mj.UsesKeep && deadlineTicks == 0)
+        {
+            int mjCount = RunMicroJitCount(mj, input, startAt, IlBacktrackBudget);
+            if (mjCount >= 0) return mjCount;
+        }
+#endif
+
+        Span<int> regs = GroupCount <= 16 ? stackalloc int[GroupCount * 2] : new int[GroupCount * 2];
+        int[]? bt = null;
+        int count = 0;
+        int pos = startAt;
+        int len = input.Length;
+        bool hasKeep = Analyzed.HasKeep;
+        while (pos <= len)
+        {
+            var st = Execute(input, pos, pos, anchoredAtScanFrom: false, regs, vmState: null, ref bt, DefaultMaxWork, deadlineTicks, default, needAllCaptures: false);
+            if (st == MatchStatus.TimedOut) throw new OnigMatchTimeoutException(Source, matchTimeout);
+            if (st != MatchStatus.Matched) break;
+            count++;
+            int s = regs[0];
+            int e = regs[1];
+            if (hasKeep ? e <= pos : e <= s)
+            {
+                int advFrom = hasKeep ? pos : e;
+                pos = advFrom < len && char.IsHighSurrogate(input[advFrom]) && advFrom + 1 < len ? advFrom + 2 : advFrom + 1;
+            }
+            else
+            {
+                pos = e;
+            }
+        }
+        return count;
+    }
+
+#if !NETSTANDARD2_0
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe void ProbeWindowsStack(int bytes)
+    {
+        // Walk downward in guaranteed 2 KB (< 4 KB PAGE_GUARD) steps so Windows commits every stack page
+        // before entering a MicroJit baseline function whose stack frame exceeds 4 KB.
+        byte* page = stackalloc byte[2048];
+        Volatile.Write(ref page[0], 0);
+        if (bytes > 2048)
+            ProbeWindowsStack(bytes - 2048);
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal int RunMicroJit(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startAt,
+        int scanFrom,
+        bool anchoredAtScanFrom,
+        Span<int> captureRegisters,
+        bool writeCaps,
+        int btBudget,
+        long deadlineTicks)
+    {
+        mj.Touch();
+        if (mj.WindowsStackProbeBytes > 0)
+            ProbeWindowsStack(mj.WindowsStackProbeBytes);
+        bool needCaps = writeCaps && mj.CaptureCount > 0 && captureRegisters.Length >= GroupCount * 2;
+        int modeFlags = (anchoredAtScanFrom ? CompiledMicroJitArtifact.ModeMatchAt : CompiledMicroJitArtifact.ModeSearchOnce)
+            | (needCaps ? CompiledMicroJitArtifact.FlagWriteCaps : 0);
+        var execOpts = deadlineTicks != 0
+            ? s_microJitTimeoutChunkFuel
+            : (text.Length <= 512 || anchoredAtScanFrom ? s_microJitShortSuppressGc : s_microJitInfiniteFuel);
+
+        try
+        {
+            long res;
+            if (!mj.NeedsScratchBufferForMatch(needCaps))
+            {
+                res = mj.ExecFn.InvokeWithReadOnlyChars(text, scanFrom, startAt, modeFlags, btBudget, options: execOpts);
+            }
+            else if (needCaps && !mj.NeedsBacktrack && mj.LoopCount == 0 && mj.SnapshotCount == 0)
+            {
+                // Deterministic capturing pattern: write captures directly into caller's captureRegisters span!
+                res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                    text,
+                    MemoryMarshal.Cast<int, char>(captureRegisters),
+                    scanFrom, startAt, modeFlags, btBudget, options: execOpts);
+            }
+            else
+            {
+                int baseInts = mj.BaseScratchInts(needCaps);
+                int minInts = baseInts + (mj.NeedsBacktrack ? 96 : 0);
+                if (minInts <= 256)
+                {
+                    Span<int> scratch = stackalloc int[256];
+                    res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                        text,
+                        MemoryMarshal.Cast<int, char>(scratch),
+                        scanFrom, startAt, modeFlags, btBudget, options: execOpts);
+
+                    if (res >= 0)
+                    {
+                        if (needCaps)
+                            scratch.Slice(2, GroupCount * 2 - 2).CopyTo(captureRegisters.Slice(2, GroupCount * 2 - 2));
+                        if (captureRegisters.Length >= 2)
+                        {
+                            captureRegisters[0] = (int)((ulong)res >> 32);
+                            captureRegisters[1] = (int)(uint)res;
+                        }
+                        return IlStatus.Matched;
+                    }
+                    if (res == CompiledMicroJitArtifact.ResultStackOverflow)
+                        return RunMicroJitPooled(mj, text, startAt, scanFrom, modeFlags, captureRegisters, needCaps, baseInts, btBudget, deadlineTicks, execOpts);
+                }
+                else
+                {
+                    return RunMicroJitPooled(mj, text, startAt, scanFrom, modeFlags, captureRegisters, needCaps, baseInts, btBudget, deadlineTicks, execOpts);
+                }
+            }
+
+            if (res >= 0)
+            {
+                if (captureRegisters.Length >= 2)
+                {
+                    captureRegisters[0] = (int)((ulong)res >> 32);
+                    captureRegisters[1] = (int)(uint)res;
+                }
+                return IlStatus.Matched;
+            }
+            if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                return IlStatus.NoMatch;
+            if (res == CompiledMicroJitArtifact.ResultBacktrackLimitExceeded)
+                return IlStatus.BacktrackLimitExceeded;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                return IlStatus.TimedOut;
+        }
+        catch (ObjectDisposedException)
+        {
+            // Concurrent cache eviction / Gen2 idle reclamation race: fall back cleanly to Tier-0 Bytecode VM
+        }
+
+        return IlStatus.FallbackToVm;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int RunMicroJitPooled(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startAt,
+        int scanFrom,
+        int modeFlags,
+        Span<int> captureRegisters,
+        bool needCaps,
+        int baseInts,
+        int btBudget,
+        long deadlineTicks,
+        ExecutionOptions execOpts)
+    {
+        int[] rented = ArrayPool<int>.Shared.Rent(Math.Max(16_384, baseInts + 1024));
+        try
+        {
+            long res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                text,
+                MemoryMarshal.Cast<int, char>(rented.AsSpan()),
+                scanFrom, startAt, modeFlags, btBudget, options: execOpts);
+
+            if (res >= 0)
+            {
+                if (needCaps)
+                    rented.AsSpan(2, GroupCount * 2 - 2).CopyTo(captureRegisters.Slice(2, GroupCount * 2 - 2));
+                if (captureRegisters.Length >= 2)
+                {
+                    captureRegisters[0] = (int)((ulong)res >> 32);
+                    captureRegisters[1] = (int)(uint)res;
+                }
+                return IlStatus.Matched;
+            }
+            if (res == CompiledMicroJitArtifact.ResultNoMatch)
+                return IlStatus.NoMatch;
+            if (res == CompiledMicroJitArtifact.ResultBacktrackLimitExceeded)
+                return IlStatus.BacktrackLimitExceeded;
+        }
+        catch (JitTrapException ex) when (ex.Trap == TrapKind.FuelExhausted)
+        {
+            if (deadlineTicks != 0 && Stopwatch.GetTimestamp() >= deadlineTicks)
+                return IlStatus.TimedOut;
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            ArrayPool<int>.Shared.Return(rented);
+        }
+
+        return IlStatus.FallbackToVm;
+    }
+
+    [SkipLocalsInit]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int RunMicroJitCount(
+        CompiledMicroJitArtifact mj,
+        ReadOnlySpan<char> text,
+        int startAt,
+        int btBudget)
+    {
+        mj.Touch();
+        if (mj.WindowsStackProbeBytes > 0)
+            ProbeWindowsStack(mj.WindowsStackProbeBytes);
+        var execOpts = text.Length <= 512 ? s_microJitShortSuppressGc : s_microJitInfiniteFuel;
+        try
+        {
+            long res;
+            if (!mj.NeedsScratchBufferForCount)
+            {
+                res = mj.ExecFn.InvokeWithReadOnlyChars(
+                    text,
+                    startAt,
+                    startAt,
+                    CompiledMicroJitArtifact.ModeCountMatches,
+                    btBudget,
+                    options: execOpts);
+            }
+            else
+            {
+                int baseInts = mj.BaseScratchInts(captureNeeded: false);
+                int minInts = baseInts + (mj.NeedsBacktrack ? 96 : 0);
+                if (minInts <= 256)
+                {
+                    Span<int> scratch = stackalloc int[256];
+                    res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                        text,
+                        MemoryMarshal.Cast<int, char>(scratch),
+                        startAt,
+                        startAt,
+                        CompiledMicroJitArtifact.ModeCountMatches,
+                        btBudget,
+                        options: execOpts);
+
+                    if (res == CompiledMicroJitArtifact.ResultStackOverflow)
+                    {
+                        int[] rented = ArrayPool<int>.Shared.Rent(Math.Max(16_384, baseInts + 1024));
+                        try
+                        {
+                            res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                                text,
+                                MemoryMarshal.Cast<int, char>(rented.AsSpan()),
+                                startAt,
+                                startAt,
+                                CompiledMicroJitArtifact.ModeCountMatches,
+                                btBudget,
+                                options: execOpts);
+                        }
+                        finally
+                        {
+                            ArrayPool<int>.Shared.Return(rented);
+                        }
+                    }
+                }
+                else
+                {
+                    int[] rented = ArrayPool<int>.Shared.Rent(Math.Max(16_384, baseInts + 1024));
+                    try
+                    {
+                        res = mj.ExecFn.InvokeWithCharsReadAndWrite(
+                            text,
+                            MemoryMarshal.Cast<int, char>(rented.AsSpan()),
+                            startAt,
+                            startAt,
+                            CompiledMicroJitArtifact.ModeCountMatches,
+                            btBudget,
+                            options: execOpts);
+                    }
+                    finally
+                    {
+                        ArrayPool<int>.Shared.Return(rented);
+                    }
+                }
+            }
+
+            if (res >= 0)
+                return (int)res;
+        }
+        catch (JitTrapException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+
+        return -1;
+    }
+#endif
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal unsafe int RunIl(
@@ -557,9 +1060,10 @@ internal sealed class CompiledOnigCore
 }
 
 /// <summary>
-/// High-performance Oniguruma 6.9.10 regular expression engine powered by Regine's 4-engine tiered architecture:
-/// SIMD fast paths, Tier-0 Bytecode VM, Tier-1 DynamicMethod IL JIT with tick-based auto tier-up,
-/// lock-free XxHash64 Bytecode + 4-way IL caches, and Linear Lazy DFA / PikeVM ReDoS fallback.
+/// High-performance Oniguruma 6.9.10 regular expression engine powered by Regine's 5-engine tiered architecture:
+/// SIMD fast paths, Tier-0 Bytecode VM, Tier-1 MicroJit Native x64/ARM64 JIT (100% NativeAOT-compatible),
+/// Tier-2 DynamicMethod IL JIT with tick-based auto tier-up, lock-free XxHash64 caches with automatic Gen2 GC
+/// native memory reclamation, and Linear Lazy DFA / PikeVM ReDoS fallback.
 /// Thread-safe and immutable once created.
 /// </summary>
 public sealed class OnigRegex
@@ -571,6 +1075,11 @@ public sealed class OnigRegex
     internal CompiledOnigCore Core => _core;
 
     public static bool IsDynamicCodeSupported => Polyfill.IsDynamicCodeSupported && !CompiledOnigCore.DisableDynamicCodeForTesting;
+
+    /// <summary>
+    /// Returns true if the current OS and CPU support MicroJit native x86-64 / ARM64 machine-code generation.
+    /// </summary>
+    public static bool IsMicroJitSupported => MicroJitCompiler.IsSupported;
 
     public OnigRegex(string pattern, OnigPatternOptions patternOptions = OnigPatternOptions.None)
         : this(pattern, patternOptions, OnigOptions.Default)
@@ -647,6 +1156,9 @@ public sealed class OnigRegex
     public OnigOptions Options => _options;
     public OnigExecutionMode ExecutionMode => _core.Mode;
     public bool IsTier1Compiled => _core.IsTier1Compiled;
+    public bool IsMicroJitCompiled => _core.IsMicroJitCompiled;
+    public bool DisableIlCompilation => _core.DisableIlCompilation;
+    public bool DisableMicroJitCompilation => _core.DisableMicroJitCompilation;
     public bool IsSpecializedFastPath => _core.Specialized is not null;
     public PrefilterKind PrefilterKind => _core.Analyzed.Prefilter.Kind;
     public int GroupCount => _core.GroupCount;
@@ -710,7 +1222,7 @@ public sealed class OnigRegex
         int[]? bt = null;
         var st = _core.Execute(
             input, startAt, startAt, anchoredAtScanFrom: false, caps, vmState: null, ref bt,
-            maxWork, deadline, options.CancellationToken, allowTier1: !customBudget);
+            maxWork, deadline, options.CancellationToken, allowTier1: !customBudget, needAllCaptures: false);
 
         if (st == MatchStatus.Matched)
         {
@@ -794,29 +1306,8 @@ public sealed class OnigRegex
         if ((uint)startAt > (uint)input.Length)
             throw new ArgumentOutOfRangeException(nameof(startAt));
 
-        if (_core.Specialized is { } spec && _matchTimeout == Timeout.InfiniteTimeSpan)
-            return spec.CountMatches(input, startAt);
-
         long deadline = CompiledOnigCore.ComputeDeadline(_matchTimeout);
-        Span<int> regs = _core.GroupCount <= 16 ? stackalloc int[_core.GroupCount * 2] : new int[_core.GroupCount * 2];
-        int[]? bt = null;
-        int count = 0;
-        int pos = startAt;
-        int len = input.Length;
-        while (pos <= len)
-        {
-            var st = _core.Execute(input, pos, pos, anchoredAtScanFrom: false, regs, vmState: null, ref bt, _core.DefaultMaxWork, deadline, default);
-            if (st == MatchStatus.TimedOut) throw new OnigMatchTimeoutException(Source, _matchTimeout);
-            if (st != MatchStatus.Matched) break;
-            count++;
-            int s = regs[0];
-            int e = regs[1];
-            if (e <= pos)
-                pos = pos < len && char.IsHighSurrogate(input[pos]) && pos + 1 < len ? pos + 2 : pos + 1;
-            else
-                pos = e;
-        }
-        return count;
+        return _core.CountMatchesFast(input, startAt, deadline, _matchTimeout);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

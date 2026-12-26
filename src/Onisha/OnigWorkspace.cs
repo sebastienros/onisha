@@ -71,7 +71,7 @@ public sealed class OnigWorkspace
 
         var st = _core.Execute(
             input, startAt, startAt, anchoredAtScanFrom: false, _regs, _vmState, ref _ilBtStack,
-            maxWork, deadline, options.CancellationToken, allowTier1: !customBudget);
+            maxWork, deadline, options.CancellationToken, allowTier1: !customBudget, needAllCaptures: false);
 
         if (st == MatchStatus.Matched)
         {
