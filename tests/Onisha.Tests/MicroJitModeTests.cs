@@ -407,13 +407,13 @@ public class MicroJitModeTests
         Assert.Equal(2, JitCompiler.GetMemoryStats().LiveModules);
         Assert.True(OnigCache.GetMicroJitArenaStats().MappedBytes > 0);
 
-        // First Gen2 GC advances epoch; keep using `active` so its LastUsedEpoch refreshes, while `idle` stays untouched
-        ForceFullGc();
+        // First Gen2 GC advances epoch by 1; keep using `active` so its LastUsedEpoch refreshes, while `idle` stays untouched
+        TriggerSingleGen2Gc();
         Assert.True(active.IsMatch("active_auto_2026-12-25"));
 
         // Second Gen2 GC sees `idle` was unused across an entire Gen2 cycle -> automatically evicts & disposes `idle`,
         // while `active` remains compiled and hot!
-        ForceFullGc();
+        TriggerSingleGen2Gc();
         Assert.False(idle.IsMicroJitCompiled);
         Assert.True(active.IsMicroJitCompiled);
         Assert.Equal(1, OnigCache.MicroJitCount);
@@ -421,8 +421,8 @@ public class MicroJitModeTests
 
         // Now stop using `active` too; after two Gen2 GC cycles with zero calls to OnigCache.Clear(),
         // ALL native modules AND Onisha's executable memory slabs are reclaimed automatically to 0!
-        ForceFullGc();
-        ForceFullGc();
+        TriggerSingleGen2Gc();
+        TriggerSingleGen2Gc();
         Assert.False(active.IsMicroJitCompiled);
         Assert.Equal(0, OnigCache.MicroJitCount);
 
@@ -567,11 +567,18 @@ public class MicroJitModeTests
             Assert.Equal(baseline.MappedExecutableBytes, after.MappedExecutableBytes);
         }
     }
+    private static void TriggerSingleGen2Gc()
+    {
+        GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
+    }
+
     private static void ForceFullGc()
     {
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
         GC.WaitForPendingFinalizers();
         GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+        GC.WaitForPendingFinalizers();
     }
 #endif
 }

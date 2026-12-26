@@ -547,7 +547,7 @@ public sealed class OnigScanner
                             // BacktrackLimitExceeded or FallbackToVm -> fall through to Tier-0 VM with full work & memo tracking!
                         }
 #if !NETSTANDARD2_0
-                        else if (e.Core.ActiveMicroJit is { } mj && !e.Core.ShouldBypassMicroJitForShortDeterministic(input.Length))
+                        else if (e.Core.ActiveMicroJit is { } mj)
                         {
                             int mjRes = e.Core.RunMicroJit(
                                 mj, input, startAt, pos, anchoredAtScanFrom: true, e.Captures,

@@ -28,7 +28,8 @@ internal sealed class CompiledOnigCore
 {
 #if !NETSTANDARD2_0
     private static readonly ExecutionOptions s_microJitInfiniteFuel = new() { Fuel = long.MaxValue / 2, MaxRecursionDepth = 64 };
-    private static readonly ExecutionOptions s_microJitTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64 };
+    private static readonly ExecutionOptions s_microJitShortSuppressGc = new() { Fuel = 250_000, MaxRecursionDepth = 64, SuppressGcTransition = true };
+    private static readonly ExecutionOptions s_microJitTimeoutChunkFuel = new() { Fuel = 50_000, MaxRecursionDepth = 64, SuppressGcTransition = true };
 #endif
 
     public readonly string Source;
@@ -384,10 +385,6 @@ internal sealed class CompiledOnigCore
         }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool ShouldBypassMicroJitForShortDeterministic(int textLength) =>
-        Mode == OnigExecutionMode.AutoTierUp && textLength < 64 && _bytecode is { IsDeterministic: true };
-
     [MethodImpl(MethodImplOptions.NoInlining)]
     private LinearEngine? GetOrBuildLinearEngine()
     {
@@ -500,7 +497,7 @@ internal sealed class CompiledOnigCore
                 // IlStatus.FallbackToVm (surrogate hit) or non-linear BacktrackLimitExceeded -> Tier-0 Bytecode VM!
             }
 #if !NETSTANDARD2_0
-            else if (_microJitArtifact is { } mj && !ShouldBypassMicroJitForShortDeterministic(text.Length))
+            else if (_microJitArtifact is { } mj)
             {
                 int mjRes = RunMicroJit(mj, text, startAt, scanFrom, anchoredAtScanFrom, captureRegisters, needAllCaptures, IlBacktrackBudget, deadlineTicks);
                 if (mjRes == IlStatus.Matched) return MatchStatus.Matched;
@@ -612,7 +609,7 @@ internal sealed class CompiledOnigCore
                 }
             }
 #if !NETSTANDARD2_0
-            else if (_microJitArtifact is { } mj && !ShouldBypassMicroJitForShortDeterministic(text.Length))
+            else if (_microJitArtifact is { } mj)
             {
                 int mjRes = RunMicroJit(mj, text, startAt, scanFrom, anchoredAtScanFrom: false, default, writeCaps: false, IlBacktrackBudget, deadlineTicks);
                 if (mjRes == IlStatus.Matched) return MatchStatus.Matched;
@@ -682,6 +679,17 @@ internal sealed class CompiledOnigCore
     }
 
 #if !NETSTANDARD2_0
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe void ProbeWindowsStack(int bytes)
+    {
+        // Walk downward in guaranteed 2 KB (< 4 KB PAGE_GUARD) steps so Windows commits every stack page
+        // before entering a MicroJit baseline function whose stack frame exceeds 4 KB.
+        byte* page = stackalloc byte[2048];
+        Volatile.Write(ref page[0], 0);
+        if (bytes > 2048)
+            ProbeWindowsStack(bytes - 2048);
+    }
+
     [SkipLocalsInit]
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal int RunMicroJit(
@@ -696,10 +704,14 @@ internal sealed class CompiledOnigCore
         long deadlineTicks)
     {
         mj.Touch();
+        if (mj.WindowsStackProbeBytes > 0)
+            ProbeWindowsStack(mj.WindowsStackProbeBytes);
         bool needCaps = writeCaps && mj.CaptureCount > 0 && captureRegisters.Length >= GroupCount * 2;
         int modeFlags = (anchoredAtScanFrom ? CompiledMicroJitArtifact.ModeMatchAt : CompiledMicroJitArtifact.ModeSearchOnce)
             | (needCaps ? CompiledMicroJitArtifact.FlagWriteCaps : 0);
-        var execOpts = deadlineTicks == 0 ? s_microJitInfiniteFuel : s_microJitTimeoutChunkFuel;
+        var execOpts = deadlineTicks != 0
+            ? s_microJitTimeoutChunkFuel
+            : (text.Length <= 512 || anchoredAtScanFrom ? s_microJitShortSuppressGc : s_microJitInfiniteFuel);
 
         try
         {
@@ -838,6 +850,9 @@ internal sealed class CompiledOnigCore
         int btBudget)
     {
         mj.Touch();
+        if (mj.WindowsStackProbeBytes > 0)
+            ProbeWindowsStack(mj.WindowsStackProbeBytes);
+        var execOpts = text.Length <= 512 ? s_microJitShortSuppressGc : s_microJitInfiniteFuel;
         try
         {
             long res;
@@ -849,7 +864,7 @@ internal sealed class CompiledOnigCore
                     startAt,
                     CompiledMicroJitArtifact.ModeCountMatches,
                     btBudget,
-                    options: s_microJitInfiniteFuel);
+                    options: execOpts);
             }
             else
             {
@@ -865,7 +880,7 @@ internal sealed class CompiledOnigCore
                         startAt,
                         CompiledMicroJitArtifact.ModeCountMatches,
                         btBudget,
-                        options: s_microJitInfiniteFuel);
+                        options: execOpts);
 
                     if (res == CompiledMicroJitArtifact.ResultStackOverflow)
                     {
@@ -879,7 +894,7 @@ internal sealed class CompiledOnigCore
                                 startAt,
                                 CompiledMicroJitArtifact.ModeCountMatches,
                                 btBudget,
-                                options: s_microJitInfiniteFuel);
+                                options: execOpts);
                         }
                         finally
                         {
@@ -899,7 +914,7 @@ internal sealed class CompiledOnigCore
                             startAt,
                             CompiledMicroJitArtifact.ModeCountMatches,
                             btBudget,
-                            options: s_microJitInfiniteFuel);
+                            options: execOpts);
                     }
                     finally
                     {

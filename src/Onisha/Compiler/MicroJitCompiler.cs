@@ -43,6 +43,7 @@ public sealed class CompiledMicroJitArtifact : IDisposable
     public readonly bool UsesKeep;
     public readonly bool AllCapturesUnconditional;
     public readonly int MachineCodeBytes;
+    public readonly int WindowsStackProbeBytes;
 
     // Owner refcount (owning core(s) + cache slot) for deterministic disposal while CompiledModule itself
     // ref-counts active in-flight executions safely.
@@ -59,7 +60,8 @@ public sealed class CompiledMicroJitArtifact : IDisposable
         bool needsBacktrack,
         bool needsCapsForExecution,
         bool usesKeep,
-        bool allCapturesUnconditional)
+        bool allCapturesUnconditional,
+        int windowsStackProbeBytes = 0)
     {
         Module = module;
         ExecFn = execFn;
@@ -72,6 +74,7 @@ public sealed class CompiledMicroJitArtifact : IDisposable
         UsesKeep = usesKeep;
         AllCapturesUnconditional = allCapturesUnconditional;
         MachineCodeBytes = module.MachineCodeBytes;
+        WindowsStackProbeBytes = windowsStackProbeBytes;
         _lastUsedEpoch = Volatile.Read(ref OnigCache.s_gcEpoch);
     }
 
@@ -499,6 +502,7 @@ public static class MicroJitCompiler
         // Detect deterministic quoted-string / disjoint-alt quantifier loops (e.g. "([^"\\]|\\.)*")
         // so they compile to single-pass AVX2 SkipCharBitmapU16 loops without forcing backtracking!
         var fusedQuotedLoops = DetectFusedQuotedLoops(program, code, opOffsets, ipToIndex);
+        var fusedLiteralTries = DetectFusedLiteralTries(program, code, opOffsets, ipToIndex, fusedQuotedLoops);
 
         if (!needsBacktrack && conditionalBtIndices is not null)
         {
@@ -510,6 +514,17 @@ public static class MicroJitCompiler
                     foreach (var fq in fusedQuotedLoops.Values)
                     {
                         if (btIdx >= fq.HeadIdx && btIdx <= fq.EndIdx)
+                        {
+                            insideFused = true;
+                            break;
+                        }
+                    }
+                }
+                if (!insideFused && fusedLiteralTries is not null)
+                {
+                    foreach (var ft in fusedLiteralTries.Values)
+                    {
+                        if (btIdx >= ft.HeadIdx && btIdx <= ft.EndIdx)
                         {
                             insideFused = true;
                             break;
@@ -767,6 +782,19 @@ public static class MicroJitCompiler
                 foreach (var fq in fusedQuotedLoops.Values)
                 {
                     if (targetIdx > fq.HeadIdx && targetIdx <= fq.EndIdx)
+                    {
+                        insideFused = true;
+                        break;
+                    }
+                }
+                if (insideFused) continue;
+            }
+            if (fusedLiteralTries is not null)
+            {
+                bool insideFused = false;
+                foreach (var ft in fusedLiteralTries.Values)
+                {
+                    if (targetIdx > ft.HeadIdx && targetIdx <= ft.EndIdx)
                     {
                         insideFused = true;
                         break;
@@ -1150,6 +1178,18 @@ public static class MicroJitCompiler
                 if (locLoopStart.HasValue)
                     fn.BranchIfTrue(fn.Eq(fn.LoadLocal(locPos), fn.LoadLocal(locLoopStart.Value)), failLabel);
                 idx = fq.EndIdx;
+                continue;
+            }
+
+            // Emit fused deterministic prefix-free literal trie (eliminates backtracking & scratch on keyword alternations!)
+            if (fusedLiteralTries is not null && fusedLiteralTries.TryGetValue(idx, out var ft))
+            {
+                bool hasJoinLbl = ipLabels.TryGetValue(ft.JoinIdx, out var joinLbl);
+                var doneLbl = hasJoinLbl ? joinLbl : fn.DefineLabel();
+                EmitFusedLiteralTrie(mb, fn, bufText, textLen, locPos, ft, failLabel, doneLbl);
+                if (!hasJoinLbl)
+                    fn.MarkLabel(doneLbl);
+                idx = ft.EndIdx;
                 continue;
             }
 
@@ -2592,6 +2632,16 @@ public static class MicroJitCompiler
         fn.Return(fn.ConstI64(CompiledMicroJitArtifact.ResultStackOverflow));
 
         IrModule irModule = mb.Build(verify: true);
+        int windowsStackProbeBytes = 0;
+        if (OperatingSystem.IsWindows())
+        {
+            int estFrameBytes = ComputeEstimatedStackFrameBytes(irModule.Functions[0]);
+            if (estFrameBytes > 65_536)
+                return null;
+            if (estFrameBytes > 3072)
+                windowsStackProbeBytes = ((estFrameBytes + 6144 + 4095) / 4096) * 4096;
+        }
+
         CompiledModule compiled = codeArena is not null
             ? JitCompiler.Compile(
                 irModule,
@@ -2613,7 +2663,22 @@ public static class MicroJitCompiler
             needsBacktrack,
             needsCapsForExecution,
             usesKeep,
-            program.AllCapturesUnconditional);
+            program.AllCapturesUnconditional,
+            windowsStackProbeBytes);
+    }
+
+    private static int ComputeEstimatedStackFrameBytes(IrFunction fn)
+    {
+        int nonConstVals = 0;
+        var instrs = fn.Instructions;
+        for (int i = 0; i < instrs.Length; i++)
+        {
+            var ins = instrs[i];
+            if (ins.Dest >= 0 && ins.Op is not (IrOp.Arg or IrOp.ConstI32 or IrOp.ConstI64 or IrOp.ConstF32 or IrOp.ConstF64))
+                nonConstVals++;
+        }
+        int slots = fn.Locals.Length + nonConstVals + fn.Signature.Parameters.Length + 16;
+        return slots * 8 + 128;
     }
 
     private static bool IsAllAscii(string s)
@@ -3302,6 +3367,577 @@ public static class MicroJitCompiler
             Min = min;
             IsLoopInitForm = isLoopInitForm;
         }
+    }
+
+    private readonly struct FusedLiteralTrie
+    {
+        public readonly int HeadIdx;
+        public readonly int EndIdx;
+        public readonly int JoinIdx;
+        public readonly string[] Literals;
+        public readonly bool AsciiIgnoreCase;
+
+        public FusedLiteralTrie(int headIdx, int endIdx, int joinIdx, string[] literals, bool asciiIgnoreCase)
+        {
+            HeadIdx = headIdx;
+            EndIdx = endIdx;
+            JoinIdx = joinIdx;
+            Literals = literals;
+            AsciiIgnoreCase = asciiIgnoreCase;
+        }
+    }
+
+    private static bool IsAsciiLetterChar(int ch) => (uint)((ch | 0x20) - 'a') < 26u;
+
+    private static bool HasAsciiLetterStr(string s)
+    {
+        for (int i = 0; i < s.Length; i++)
+            if (IsAsciiLetterChar(s[i])) return true;
+        return false;
+    }
+
+    private static bool HasExternalJumpInto(
+        BytecodeProgram program,
+        int[] code,
+        List<int> opOffsets,
+        Dictionary<int, int> ipToIndex,
+        int headIdx,
+        int endIdx)
+    {
+        bool HitsInterior(int targetIp) =>
+            ipToIndex.TryGetValue(targetIp, out int tIdx) && tIdx > headIdx && tIdx <= endIdx;
+
+        for (int j = 0; j < opOffsets.Count; j++)
+        {
+            if (j >= headIdx && j <= endIdx) continue;
+            int ip = opOffsets[j];
+            var op = (OpCode)code[ip];
+            switch (op)
+            {
+                case OpCode.Jump:
+                case OpCode.JumpBack:
+                    if (HitsInterior(code[ip + 1])) return true;
+                    break;
+                case OpCode.Split:
+                case OpCode.SplitLazy:
+                case OpCode.Alt:
+                    if (HitsInterior(code[ip + 1]) || HitsInterior(code[ip + 2])) return true;
+                    break;
+                case OpCode.AltSwitch:
+                {
+                    int[] tbl = program.AltSwitches[code[ip + 1]];
+                    for (int k = 0; k < tbl.Length; k++)
+                        if (tbl[k] >= 0 && HitsInterior(tbl[k])) return true;
+                    break;
+                }
+                case OpCode.LoopHead:
+                    if (HitsInterior(code[ip + 5])) return true;
+                    break;
+                case OpCode.LoopTail:
+                    if (HitsInterior(code[ip + 2]) || HitsInterior(code[ip + 3])) return true;
+                    break;
+                case OpCode.LookStart:
+                    if (HitsInterior(code[ip + 3])) return true;
+                    break;
+                case OpCode.CondStart:
+                    if (HitsInterior(code[ip + 2])) return true;
+                    break;
+                case OpCode.CondRef:
+                    if (HitsInterior(code[ip + 1])) return true;
+                    break;
+            }
+        }
+        return false;
+    }
+
+    private static bool CollectBytecodeLiteralTrie(
+        BytecodeProgram program,
+        int[] code,
+        List<int> opOffsets,
+        Dictionary<int, int> ipToIndex,
+        int curIdx,
+        int joinIdx,
+        string prefix,
+        List<string> output,
+        ref bool? icMode,
+        int maxLiterals,
+        int depth)
+    {
+        if (depth > 32 || output.Count >= maxLiterals) return false;
+
+        while (curIdx < joinIdx)
+        {
+            int ip = opOffsets[curIdx];
+            var op = (OpCode)code[ip];
+            switch (op)
+            {
+                case OpCode.AltSwitch:
+                {
+                    int[] tbl = program.AltSwitches[code[ip + 1]];
+                    for (int k = 0; k < tbl.Length; k++)
+                    {
+                        if (tbl[k] >= 0)
+                        {
+                            if (!ipToIndex.TryGetValue(tbl[k], out int tIdx) || tIdx <= curIdx || tIdx > joinIdx)
+                                return false;
+                        }
+                    }
+                    curIdx++;
+                    break;
+                }
+
+                case OpCode.Alt:
+                {
+                    int b1 = code[ip + 1];
+                    int b2 = code[ip + 2];
+                    if (b1 <= ip || b2 <= ip) return false;
+                    if (!ipToIndex.TryGetValue(b1, out int idx1) || !ipToIndex.TryGetValue(b2, out int idx2)) return false;
+                    if (idx1 > joinIdx || idx2 > joinIdx) return false;
+                    if (!CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, idx1, joinIdx, prefix, output, ref icMode, maxLiterals, depth + 1))
+                        return false;
+                    return CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, idx2, joinIdx, prefix, output, ref icMode, maxLiterals, depth + 1);
+                }
+
+                case OpCode.Jump:
+                {
+                    int tgt = code[ip + 1];
+                    if (tgt <= ip || !ipToIndex.TryGetValue(tgt, out int tgtIdx) || tgtIdx > joinIdx) return false;
+                    curIdx = tgtIdx;
+                    break;
+                }
+
+                case OpCode.MatchChar:
+                {
+                    int ch = code[ip + 1];
+                    if ((uint)ch >= 128u) return false;
+                    if (IsAsciiLetterChar(ch))
+                    {
+                        if (icMode == true) return false;
+                        icMode = false;
+                    }
+                    prefix = prefix.Length == 0 ? ((char)ch).ToString() : prefix + (char)ch;
+                    if (prefix.Length > 32) return false;
+                    curIdx++;
+                    break;
+                }
+
+                case OpCode.MatchCharIC2:
+                {
+                    int c0 = code[ip + 1];
+                    int c1 = code[ip + 2];
+                    if ((uint)c0 >= 128u || (uint)c1 >= 128u || !IsAsciiLetterChar(c0) || (c0 ^ 0x20) != c1)
+                        return false;
+                    if (icMode == false) return false;
+                    icMode = true;
+                    char low = (char)(c0 | 0x20);
+                    prefix = prefix.Length == 0 ? low.ToString() : prefix + low;
+                    if (prefix.Length > 32) return false;
+                    curIdx++;
+                    break;
+                }
+
+                case OpCode.MatchLiteral:
+                {
+                    string lit = program.Literals[code[ip + 1]];
+                    if (!IsAllAscii(lit)) return false;
+                    if (HasAsciiLetterStr(lit))
+                    {
+                        if (icMode == true) return false;
+                        icMode = false;
+                    }
+                    prefix = prefix.Length == 0 ? lit : prefix + lit;
+                    if (prefix.Length > 32) return false;
+                    curIdx++;
+                    break;
+                }
+
+                case OpCode.MatchLiteralAsciiIC:
+                {
+                    var ic = program.AsciiIcLiterals[code[ip + 1]];
+                    if (ic.Length == 0) return false;
+                    if (icMode == false) return false;
+                    icMode = true;
+                    string s = new string(ic.Lowered);
+                    prefix = prefix.Length == 0 ? s : prefix + s;
+                    if (prefix.Length > 32) return false;
+                    curIdx++;
+                    break;
+                }
+
+                case OpCode.AtomicLoopGeneral:
+                case OpCode.GreedyLoopGeneral:
+                {
+                    int kind = code[ip + 1];
+                    int arg = code[ip + 2];
+                    int min = code[ip + 3];
+                    int max = code[ip + 4];
+                    if (kind != LoopItemKind.Char || (uint)arg >= 128u || min != 0 || max != 1)
+                        return false;
+                    if (IsAsciiLetterChar(arg))
+                    {
+                        if (icMode == true) return false;
+                        icMode = false;
+                    }
+                    string withChar = prefix.Length == 0 ? ((char)arg).ToString() : prefix + (char)arg;
+                    if (withChar.Length > 32) return false;
+                    if (!CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, curIdx + 1, joinIdx, withChar, output, ref icMode, maxLiterals, depth + 1))
+                        return false;
+                    return CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, curIdx + 1, joinIdx, prefix, output, ref icMode, maxLiterals, depth + 1);
+                }
+
+                case OpCode.AtomicLoopBmp:
+                case OpCode.GreedyLoopBmp:
+                {
+                    var cc = program.CharClasses[code[ip + 1]];
+                    int min = code[ip + 2];
+                    int max = code[ip + 3];
+                    if (min != 0 || max != 1 || cc.FastKind != SimdScanners.CharClassFastKind.SingleChar || (uint)cc.C0 >= 128u)
+                        return false;
+                    int ch = cc.C0;
+                    if (IsAsciiLetterChar(ch))
+                    {
+                        if (icMode == true) return false;
+                        icMode = false;
+                    }
+                    string withChar = prefix.Length == 0 ? ((char)ch).ToString() : prefix + (char)ch;
+                    if (withChar.Length > 32) return false;
+                    if (!CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, curIdx + 1, joinIdx, withChar, output, ref icMode, maxLiterals, depth + 1))
+                        return false;
+                    return CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, curIdx + 1, joinIdx, prefix, output, ref icMode, maxLiterals, depth + 1);
+                }
+
+                default:
+                    return false;
+            }
+        }
+
+        if (curIdx != joinIdx || prefix.Length == 0 || prefix.Length > 32)
+            return false;
+
+        output.Add(prefix);
+        return true;
+    }
+
+    private static Dictionary<int, FusedLiteralTrie>? DetectFusedLiteralTries(
+        BytecodeProgram program,
+        int[] code,
+        List<int> opOffsets,
+        Dictionary<int, int> ipToIndex,
+        Dictionary<int, FusedQuotedLoop>? fusedQuotedLoops)
+    {
+        Dictionary<int, FusedLiteralTrie>? result = null;
+        int opCount = opOffsets.Count;
+
+        for (int headIdx = 0; headIdx + 2 < opCount; headIdx++)
+        {
+            if (fusedQuotedLoops is not null)
+            {
+                bool inQuoted = false;
+                foreach (var fq in fusedQuotedLoops.Values)
+                {
+                    if (headIdx >= fq.HeadIdx && headIdx <= fq.EndIdx) { inQuoted = true; break; }
+                }
+                if (inQuoted) continue;
+            }
+
+            int headIp = opOffsets[headIdx];
+            var headOp = (OpCode)code[headIp];
+            int firstAltIdx;
+            if (headOp == OpCode.AltSwitch)
+            {
+                firstAltIdx = headIdx + 1;
+                if (firstAltIdx >= opCount || (OpCode)code[opOffsets[firstAltIdx]] != OpCode.Alt)
+                    continue;
+            }
+            else if (headOp == OpCode.Alt)
+            {
+                firstAltIdx = headIdx;
+            }
+            else
+            {
+                continue;
+            }
+
+            int firstAltIp = opOffsets[firstAltIdx];
+            int firstBranchIp = code[firstAltIp + 1];
+            int secondBranchIp = code[firstAltIp + 2];
+            if (firstBranchIp != opOffsets[firstAltIdx + 1]) continue;
+            if (!ipToIndex.TryGetValue(secondBranchIp, out int secondIdx) || secondIdx <= firstAltIdx + 1) continue;
+
+            // BytecodeCompiler.EmitAlternative emits `Jump afterAlt` immediately before secondBranchIp.
+            int prevIp = opOffsets[secondIdx - 1];
+            if ((OpCode)code[prevIp] != OpCode.Jump) continue;
+            int joinIp = code[prevIp + 1];
+            if (!ipToIndex.TryGetValue(joinIp, out int joinIdx) || joinIdx <= secondIdx) continue;
+            int endIdx = joinIdx - 1;
+
+            // Ensure no overlap with any fused quoted loop inside [headIdx..endIdx]
+            if (fusedQuotedLoops is not null)
+            {
+                bool overlapsQuoted = false;
+                foreach (var fq in fusedQuotedLoops.Values)
+                {
+                    if (fq.HeadIdx <= endIdx && fq.EndIdx >= headIdx) { overlapsQuoted = true; break; }
+                }
+                if (overlapsQuoted) continue;
+            }
+
+            // Validate top-level AltSwitch targets all land in (headIdx..endIdx]
+            if (headOp == OpCode.AltSwitch)
+            {
+                int[] tbl = program.AltSwitches[code[headIp + 1]];
+                bool swValid = true;
+                for (int k = 0; k < tbl.Length; k++)
+                {
+                    if (tbl[k] >= 0 && (!ipToIndex.TryGetValue(tbl[k], out int tIdx) || tIdx <= headIdx || tIdx > endIdx))
+                    {
+                        swValid = false;
+                        break;
+                    }
+                }
+                if (!swValid) continue;
+            }
+
+            var rawLiterals = new List<string>(16);
+            bool? icMode = null;
+            if (!CollectBytecodeLiteralTrie(program, code, opOffsets, ipToIndex, firstAltIdx, joinIdx, "", rawLiterals, ref icMode, maxLiterals: 128, depth: 0))
+                continue;
+
+            bool asciiIc = icMode == true;
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var unique = new List<string>(rawLiterals.Count);
+            for (int i = 0; i < rawLiterals.Count; i++)
+            {
+                string s = asciiIc ? rawLiterals[i].ToLowerInvariant() : rawLiterals[i];
+                if (seen.Add(s)) unique.Add(s);
+            }
+            if (unique.Count < 2) continue;
+
+            // Strictly prefix-free check: in sorted order, any prefix pair must be adjacent.
+            // Guarantees zero backtracking and exact Oniguruma left-to-right semantics!
+            var sorted = unique.ToArray();
+            Array.Sort(sorted, StringComparer.Ordinal);
+            bool prefixFree = true;
+            for (int i = 0; i + 1 < sorted.Length; i++)
+            {
+                if (sorted[i + 1].StartsWith(sorted[i], StringComparison.Ordinal))
+                {
+                    prefixFree = false;
+                    break;
+                }
+            }
+            if (!prefixFree) continue;
+
+            if (HasExternalJumpInto(program, code, opOffsets, ipToIndex, headIdx, endIdx))
+                continue;
+
+            result ??= new Dictionary<int, FusedLiteralTrie>(2);
+            result[headIdx] = new FusedLiteralTrie(headIdx, endIdx, joinIdx, sorted, asciiIc);
+            headIdx = endIdx;
+        }
+
+        return result;
+    }
+
+    private static void EmitTrieLitCompare(
+        IrFunctionBuilder fn,
+        BufferId bufText,
+        ValI32 textLen,
+        ValI32 posAt,
+        string lit,
+        bool asciiIc,
+        IrLabel failLbl)
+    {
+        if (lit.Length == 0) return;
+
+        fn.BranchIfTrue(fn.GtS(fn.Add(posAt, fn.ConstI32(lit.Length)), textLen), failLbl);
+
+        if (lit.Length == 1)
+        {
+            var c = fn.BufLoadU16(bufText, fn.Shl(posAt, fn.ConstI32(1)));
+            char ch = lit[0];
+            if (asciiIc && IsAsciiLetterChar(ch))
+                fn.BranchIfTrue(fn.Ne(fn.Or(c, fn.ConstI32(0x20)), fn.ConstI32(ch | 0x20)), failLbl);
+            else
+                fn.BranchIfTrue(fn.Ne(c, fn.ConstI32(ch)), failLbl);
+            return;
+        }
+
+        int offset = 0;
+        while (offset < lit.Length)
+        {
+            int chunkLen = Math.Min(8, lit.Length - offset);
+            var chunkPos = offset == 0 ? posAt : fn.Add(posAt, fn.ConstI32(offset));
+            var win = fn.CheckBufWindow(bufText, fn.Shl(chunkPos, fn.ConstI32(1)), chunkLen * 2);
+            if (!asciiIc)
+            {
+                string sub = offset == 0 && chunkLen == lit.Length ? lit : lit.Substring(offset, chunkLen);
+                EmitWindowLiteralCheck(fn, win, 0, sub, failLbl);
+            }
+            else
+            {
+                int p = 0;
+                while (p + 4 <= chunkLen)
+                {
+                    long mask64 = 0, low64 = 0;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        char ch = lit[offset + p + k];
+                        long m = IsAsciiLetterChar(ch) ? 0x20L : 0L;
+                        long lo = ch | m;
+                        mask64 |= m << (k * 16);
+                        low64 |= lo << (k * 16);
+                    }
+                    var v64 = fn.WindowLoadI64(win, p * 2);
+                    var folded = mask64 != 0 ? fn.Or(v64, fn.ConstI64(mask64)) : v64;
+                    fn.BranchIfTrue(fn.Ne(folded, fn.ConstI64(low64)), failLbl);
+                    p += 4;
+                }
+                while (p + 2 <= chunkLen)
+                {
+                    int mask32 = 0, low32 = 0;
+                    for (int k = 0; k < 2; k++)
+                    {
+                        char ch = lit[offset + p + k];
+                        int m = IsAsciiLetterChar(ch) ? 0x20 : 0;
+                        int lo = ch | m;
+                        mask32 |= m << (k * 16);
+                        low32 |= lo << (k * 16);
+                    }
+                    var v32 = fn.WindowLoadI32(win, p * 2);
+                    var folded = mask32 != 0 ? fn.Or(v32, fn.ConstI32(mask32)) : v32;
+                    fn.BranchIfTrue(fn.Ne(folded, fn.ConstI32(low32)), failLbl);
+                    p += 2;
+                }
+                if (p < chunkLen)
+                {
+                    char ch = lit[offset + p];
+                    var v16 = fn.WindowLoadU16(win, p * 2);
+                    if (IsAsciiLetterChar(ch))
+                        fn.BranchIfTrue(fn.Ne(fn.Or(v16, fn.ConstI32(0x20)), fn.ConstI32(ch | 0x20)), failLbl);
+                    else
+                        fn.BranchIfTrue(fn.Ne(v16, fn.ConstI32(ch)), failLbl);
+                }
+            }
+            offset += chunkLen;
+        }
+    }
+
+    private static void EmitFusedLiteralTrie(
+        IrModuleBuilder mb,
+        IrFunctionBuilder fn,
+        BufferId bufText,
+        ValI32 textLen,
+        LocalI32 locPos,
+        FusedLiteralTrie trie,
+        IrLabel failLbl,
+        IrLabel doneLbl)
+    {
+        var locBase = fn.DeclareLocalI32();
+        fn.StoreLocal(locBase, fn.LoadLocal(locPos));
+
+        void EmitNode(List<string> group, int depth)
+        {
+            if (group.Count == 1)
+            {
+                string s = group[0];
+                int rem = s.Length - depth;
+                if (rem > 0)
+                {
+                    var p = depth == 0 ? fn.LoadLocal(locBase) : fn.Add(fn.LoadLocal(locBase), fn.ConstI32(depth));
+                    EmitTrieLitCompare(fn, bufText, textLen, p, s.Substring(depth), trie.AsciiIgnoreCase, failLbl);
+                }
+                fn.StoreLocal(locPos, fn.Add(fn.LoadLocal(locBase), fn.ConstI32(s.Length)));
+                fn.Jump(doneLbl);
+                return;
+            }
+
+            // Factor longest common prefix shared by all strings in this bucket
+            int lcp = 0;
+            string first = group[0];
+            while (depth + lcp < first.Length)
+            {
+                char expected = first[depth + lcp];
+                bool allMatch = true;
+                for (int i = 1; i < group.Count; i++)
+                {
+                    if (depth + lcp >= group[i].Length || group[i][depth + lcp] != expected)
+                    {
+                        allMatch = false;
+                        break;
+                    }
+                }
+                if (!allMatch) break;
+                lcp++;
+            }
+
+            if (lcp > 0)
+            {
+                var p = depth == 0 ? fn.LoadLocal(locBase) : fn.Add(fn.LoadLocal(locBase), fn.ConstI32(depth));
+                EmitTrieLitCompare(fn, bufText, textLen, p, first.Substring(depth, lcp), trie.AsciiIgnoreCase, failLbl);
+                EmitNode(group, depth + lcp);
+                return;
+            }
+
+            // Partition sorted group by character at `depth`
+            var buckets = new List<(int Key, List<string> Items)>(8);
+            bool allLetters = true;
+            for (int i = 0; i < group.Count; i++)
+            {
+                int key = group[i][depth];
+                if (!IsAsciiLetterChar(key)) allLetters = false;
+                if (buckets.Count > 0 && buckets[^1].Key == key)
+                    buckets[^1].Items.Add(group[i]);
+                else
+                    buckets.Add((key, new List<string>(4) { group[i] }));
+            }
+
+            var posVal = depth == 0 ? fn.LoadLocal(locBase) : fn.Add(fn.LoadLocal(locBase), fn.ConstI32(depth));
+            fn.BranchIfTrue(fn.GeS(posVal, textLen), failLbl);
+            var ch = fn.BufLoadU16(bufText, fn.Shl(posVal, fn.ConstI32(1)));
+            if (trie.AsciiIgnoreCase)
+            {
+                if (allLetters)
+                    ch = fn.Or(ch, fn.ConstI32(0x20));
+                else
+                    ch = fn.Select(fn.LtU(fn.Sub(ch, fn.ConstI32('A')), fn.ConstI32(26)), fn.Or(ch, fn.ConstI32(0x20)), ch);
+            }
+
+            var bucketLabels = new IrLabel[buckets.Count];
+            for (int b = 0; b < buckets.Count; b++)
+                bucketLabels[b] = fn.DefineLabel();
+
+            if (buckets.Count <= 4)
+            {
+                for (int b = 0; b < buckets.Count; b++)
+                    fn.BranchIfTrue(fn.Eq(ch, fn.ConstI32(buckets[b].Key)), bucketLabels[b]);
+                fn.Jump(failLbl);
+            }
+            else
+            {
+                int minKey = buckets[0].Key;
+                int maxKey = buckets[^1].Key;
+                int span = maxKey - minKey + 1;
+                Span<byte> map = stackalloc byte[span];
+                map.Fill(255);
+                for (int b = 0; b < buckets.Count; b++)
+                    map[buckets[b].Key - minKey] = (byte)b;
+                var tblId = mb.AddConstData(map);
+
+                var idxVal = minKey == 0 ? ch : fn.Sub(ch, fn.ConstI32(minKey));
+                fn.BranchIfTrue(fn.GeU(idxVal, fn.ConstI32(span)), failLbl);
+                var caseId = fn.DataLoadU8(tblId, idxVal);
+                fn.Switch(caseId, failLbl, bucketLabels);
+            }
+
+            for (int b = 0; b < buckets.Count; b++)
+            {
+                fn.MarkLabel(bucketLabels[b]);
+                EmitNode(buckets[b].Items, depth + 1);
+            }
+        }
+
+        EmitNode(new List<string>(trie.Literals), 0);
     }
 
     private static Dictionary<int, FusedQuotedLoop>? DetectFusedQuotedLoops(
@@ -4480,6 +5116,21 @@ public static class MicroJitCompiler
 
         if (max == int.MaxValue && cc.IsAsciiOnly)
         {
+            if (min == 0 && cc.AsciiHi == 0)
+            {
+                // Zero-cost fast exit for optional low-ASCII classes such as \s* when the next char doesn't match.
+                var lblZeroDone = fn.DefineLabel();
+                fn.BranchIfTrue(fn.GeS(startP, textLen), lblZeroDone);
+                var c0 = fn.BufLoadU16(bufText, fn.Shl(startP, fn.ConstI32(1)));
+                fn.BranchIfTrue(fn.GeU(c0, fn.ConstI32(64)), lblZeroDone);
+                var bit0 = fn.And(fn.ShrU(fn.ConstI64(unchecked((long)cc.AsciiLo)), fn.ToI64Unsigned(c0)), fn.ConstI64(1));
+                fn.BranchIfTrue(fn.Eq(bit0, fn.ConstI64(0)), lblZeroDone);
+                var endAfter = fn.SkipCharBitmapU16(bufText, fn.Add(startP, fn.ConstI32(1)), getCcBitmap(cc, ccIdx));
+                fn.StoreLocal(locPos, endAfter);
+                fn.MarkLabel(lblZeroDone);
+                return;
+            }
+
             var bmpId = getCcBitmap(cc, ccIdx);
             var endP = fn.SkipCharBitmapU16(bufText, startP, bmpId);
             if (min > 0)
